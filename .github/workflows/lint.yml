@@ -23,7 +23,7 @@ jobs:
 
       - name: terraform validate (bootstrap + infra)
         run: |
-          for dir in terraform/bootstrap terraform/infra; do
+          for dir in terraform/bootstrap terraform/infra terraform/github; do
             echo "::group::$dir"
             terraform -chdir="$dir" init -backend=false -input=false
             terraform -chdir="$dir" validate

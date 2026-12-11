@@ -19,6 +19,8 @@ concurrency:
 env:
   AWS_REGION: ap-southeast-1
   TF_IN_AUTOMATION: "true"
+  # Cloudflare DNS/tunnel are in terraform/infra too (cloudflare.tf)
+  CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
 
 jobs:
   plan:
