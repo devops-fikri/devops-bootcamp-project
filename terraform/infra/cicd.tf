@@ -110,3 +110,44 @@ output "github_actions_role_arn" {
   value       = aws_iam_role.github_actions.arn
 }
 
+# ---------------------------------------------------------------------------
+# Plan gate: pull requests run `terraform plan` with a READ-ONLY role.
+# A PR can show what would change, but can never change anything.
+# (PRs from forks get no OIDC token, so outsiders cannot use this role.)
+# ---------------------------------------------------------------------------
+data "aws_iam_policy_document" "github_plan_assume" {
+  statement {
+    actions = ["sts:AssumeRoleWithWebIdentity"]
+    principals {
+      type        = "Federated"
+      identifiers = [aws_iam_openid_connect_provider.github.arn]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:aud"
+      values   = ["sts.amazonaws.com"]
+    }
+    condition {
+      test     = "StringEquals"
+      variable = "token.actions.githubusercontent.com:sub"
+      values   = [for repo in [var.github_repo, var.github_repo_immutable] : "repo:${repo}:pull_request"]
+    }
+  }
+}
+
+resource "aws_iam_role" "github_plan" {
+  name               = "devops-github-plan-role"
+  assume_role_policy = data.aws_iam_policy_document.github_plan_assume.json
+}
+
+# read every resource terraform refreshes, and read the state file in S3
+resource "aws_iam_role_policy_attachment" "github_plan_readonly" {
+  role       = aws_iam_role.github_plan.name
+  policy_arn = "arn:aws:iam::aws:policy/ReadOnlyAccess"
+}
+
+output "github_plan_role_arn" {
+  description = "Set as repository variable AWS_PLAN_ROLE_ARN"
+  value       = aws_iam_role.github_plan.arn
+}
+

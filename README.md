@@ -10,7 +10,7 @@
 | **Application** | <https://web.boyot.my> |
 | **Monitoring (Grafana)** | <https://monitoring.boyot.my> |
 | **Repository** | <https://github.com/devops-fikri/devops-bootcamp-project> |
-| Documentation (this page) | <https://devops-fikri.github.io/devops-bootcamp-project/> |
+| Documentation (this page) | <https://docs.boyot.my> |
 
 ![The app at web.boyot.my](docs/images/01-app-web-boyot-my.jpg)
 
@@ -71,7 +71,7 @@ ansible/
   files/ templates/   compose.yaml, Grafana provisioning + dashboard, prometheus.yaml
 scripts/              ssh_config (SSH over SSM), run-ansible.sh, set-tunnel-token.sh
 docs/images/          screenshots used on this page
-.github/workflows/    pages.yml (docs), lint.yml (format checks), app.yml (build → ECR → deploy)
+.github/workflows/    pages.yml (docs), lint.yml (format checks), terraform-plan.yml (PR plan gate), app.yml (build → ECR → deploy)
 ```
 
 ---
@@ -228,7 +228,13 @@ The monitoring server has **no public IP and no open inbound port** (only SSH fr
 ### 7. Documentation
 
 This README is published with **GitHub Pages** by the workflow `.github/workflows/pages.yml`
-on every push to `main`.
+on every push to `main`, on the custom domain **<https://docs.boyot.my>**:
+
+1. Cloudflare DNS: `docs` **CNAME** → `devops-fikri.github.io`, **DNS only** (grey cloud), so GitHub can
+   issue its own HTTPS certificate.
+2. GitHub → Settings → Pages → Custom domain `docs.boyot.my`, **Enforce HTTPS** on
+   (`gh api -X PUT repos/devops-fikri/devops-bootcamp-project/pages -f cname=docs.boyot.my -F https_enforced=true`).
+3. The old `devops-fikri.github.io/devops-bootcamp-project/` address now redirects (301) to `docs.boyot.my`.
 
 ### 8. CI/CD (bonus)
 
@@ -236,6 +242,7 @@ on every push to `main`.
 |---|---|---|
 | `pages.yml` | push to `main` (README/docs) | Builds this README with Jekyll and deploys it to GitHub Pages |
 | `lint.yml` | every push / PR | `terraform fmt -check` + `terraform validate` (both folders), `yamllint` (Ansible, workflows), `shellcheck` (scripts), app pre-flight `npm test` |
+| `terraform-plan.yml` | every PR to `main` | `terraform plan` of `terraform/infra` against the real state with a **read-only** role, result posted as a PR comment. **Required check** — `main` is protected, a PR cannot merge until the plan passes |
 | `app.yml` | push to `main` under `app/` | **Build** the multi-stage image → **push** `:<sha>` and `:latest` to private ECR → **deploy**: asks the Ansible controller (via SSM) to run `playbooks/web.yml`, which pulls the new image and recreates the container → smoke test `https://web.boyot.my` |
 
 **No AWS keys in GitHub.** The workflows log in to AWS with **OIDC**. `terraform/infra/cicd.tf` creates
@@ -246,6 +253,17 @@ the GitHub OIDC provider and the role `devops-github-actions-role`, which:
 - can only run `AWS-RunShellScript` on the **Ansible controller**.
 
 Its ARN is stored as the repository variable `AWS_ROLE_ARN` (not a secret).
+
+**Plan gate.** A second role, `devops-github-plan-role`, can only be assumed by **pull_request** jobs of
+this repo and only has AWS `ReadOnlyAccess`, so a PR can *show* what would change but never change it
+(PRs from forks get no OIDC token at all). The plan runs with `-lock=false` because it never writes state.
+Branch protection on `main` requires the **Terraform plan** check (plus lint) to pass before a PR can merge:
+
+```
+PR opened ──► terraform-plan.yml ──► OIDC (read-only) ──► terraform plan ──► comment on PR
+                                                                  │
+                         fails? ──► merge button blocked ◄────────┘
+```
 
 Deploying through the controller keeps one source of truth: CI runs the same Ansible play as a
 manual run, so a manual `ansible-playbook` right after a CI deploy still reports `changed=0`.
@@ -263,6 +281,8 @@ deploy      ──►  SSM → controller → ansible-playbook playbooks/web.yml
 | CI/CD — push image to ECR (+3%) | `app.yml` job *Build and push to ECR* |
 | CI/CD — deploy image to web server (+4%) | `app.yml` job *Deploy via Ansible controller (SSM)* |
 | CI/CD — code format checked (+2%) | `lint.yml` (terraform fmt, yamllint, shellcheck) |
+| GitHub — plan gate on PR (+3%) | `terraform-plan.yml` + branch protection on `main` (required check *Terraform plan*) |
+| GitHub — Pages on own domain (+2%) | <https://docs.boyot.my> (Cloudflare CNAME + Pages custom domain, HTTPS enforced) |
 | AWS — IAM least privilege per server (+2%) | `iam.tf`: separate role per server; only the web server can read ECR. CI role scoped in `cicd.tf` |
 
 ---

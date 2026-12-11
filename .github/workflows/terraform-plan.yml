@@ -1,0 +1,95 @@
+# Plan gate: every pull request to main runs `terraform plan` against the real
+# AWS state (read-only role) and posts the result on the PR.
+# Branch protection on main requires this check to pass before merging.
+name: Terraform plan
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+  id-token: write       # OIDC login to AWS (read-only plan role)
+  pull-requests: write  # post the plan as a PR comment
+
+concurrency:
+  group: terraform-plan-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: ap-southeast-1
+  TF_IN_AUTOMATION: "true"
+
+jobs:
+  plan:
+    name: Terraform plan
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: terraform/infra
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: 1.17.0
+          terraform_wrapper: false
+
+      - name: Log in to AWS with the read-only plan role (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # ec2.tf reads the Ansible public key from a file; the public half is not a secret
+      - name: Provide the SSH public key
+        env:
+          SSH_PUBLIC_KEY: ${{ vars.SSH_PUBLIC_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          printf '%s\n' "$SSH_PUBLIC_KEY" > ~/.ssh/devops-final.pub
+
+      - name: terraform init (S3 backend)
+        run: terraform init -input=false -no-color
+
+      # -lock=false: the plan role cannot write, so it must not take the state lock
+      - name: terraform plan
+        id: plan
+        run: |
+          set +e
+          terraform plan -input=false -no-color -lock=false -detailed-exitcode > plan.txt 2>&1
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          cat plan.txt
+          # 0 = no changes, 2 = changes (both fine), 1 = error (fails the gate)
+          [ "$code" -ne 1 ]
+
+      - name: Post plan on the pull request
+        if: always() && steps.plan.outputs.exitcode != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          CODE: ${{ steps.plan.outputs.exitcode }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          case "$CODE" in
+            0) status="✅ No changes — infrastructure matches the code." ;;
+            2) status="📝 $(grep -E '^Plan:' plan.txt || echo 'Changes detected.')" ;;
+            *) status="❌ terraform plan failed — fix before merging." ;;
+          esac
+          {
+            echo "### Terraform plan (\`terraform/infra\`)"
+            echo
+            echo "$status"
+            echo
+            echo "<details><summary>Show plan</summary>"
+            echo
+            echo '```'
+            head -c 60000 plan.txt
+            echo '```'
+            echo "</details>"
+            echo
+            echo "_Commit ${HEAD_SHA::7} · read-only role · merge is blocked until this check passes._"
+          } > comment.md
+          gh pr comment "$PR" --repo "$GITHUB_REPOSITORY" --body-file comment.md --edit-last --create-if-none
