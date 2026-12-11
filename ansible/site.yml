@@ -1,0 +1,4 @@
+# Run from the Ansible controller:  ansible-playbook site.yml
+- import_playbook: playbooks/docker.yml
+- import_playbook: playbooks/web.yml
+- import_playbook: playbooks/monitoring.yml

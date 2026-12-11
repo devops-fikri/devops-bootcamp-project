@@ -1,0 +1,59 @@
+- name: Deploy app container and node_exporter on the web server
+  hosts: web
+  become: true
+
+  tasks:
+    # ECR login through the instance IAM role: Docker asks this helper for credentials,
+    # so there is no password to store and no 12-hour token to refresh.
+    - name: Install Amazon ECR credential helper
+      ansible.builtin.apt:
+        name: amazon-ecr-credential-helper
+        state: present
+      register: apt_result
+      retries: 5
+      delay: 15
+      until: apt_result is succeeded
+
+    - name: Create Docker config folder for root
+      ansible.builtin.file:
+        path: /root/.docker
+        state: directory
+        mode: "0700"
+
+    - name: Use the credential helper for our ECR registry
+      ansible.builtin.copy:
+        dest: /root/.docker/config.json
+        mode: "0600"
+        content: "{{ {'credHelpers': {ecr_registry: 'ecr-login'}} | to_nice_json }}\n"
+
+    # Reports "changed" only when ECR has a newer image than the server
+    - name: Pull the app image from ECR
+      community.docker.docker_image_pull:
+        name: "{{ app_image }}"
+        tag: "{{ app_image_tag }}"
+        pull: always
+
+    # docker_container compares the image id and recreates only if it changed
+    - name: Run the app container on port 80
+      community.docker.docker_container:
+        name: app
+        image: "{{ app_image }}:{{ app_image_tag }}"
+        state: started
+        restart_policy: unless-stopped
+        published_ports:
+          - "80:80"
+
+    - name: Wait for the app to answer on port 80
+      ansible.builtin.uri:
+        url: http://127.0.0.1/
+        status_code: 200
+      register: app_http
+      retries: 10
+      delay: 3
+      until: app_http.status == 200
+
+- name: Install node_exporter on the web server
+  hosts: web
+  become: true
+  roles:
+    - prometheus.prometheus.node_exporter

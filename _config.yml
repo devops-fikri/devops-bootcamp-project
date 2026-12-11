@@ -1,0 +1,12 @@
+# Jekyll settings for the GitHub Pages documentation site
+title: DevOps Bootcamp — Final Project
+description: Trust Me, I'm a DevOps Engineer — Terraform, Ansible, Docker, Prometheus, Grafana, Cloudflare on AWS
+theme: jekyll-theme-cayman
+
+# Only README.md + docs/images are published; code folders are left out
+exclude:
+  - app/
+  - terraform/
+  - ansible/
+  - scripts/
+  - .gitignore

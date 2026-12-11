@@ -1,0 +1,9 @@
+apiVersion: 1
+providers:
+  - name: default
+    folder: DevOps Final Project
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    options:
+      path: /etc/grafana/dashboards

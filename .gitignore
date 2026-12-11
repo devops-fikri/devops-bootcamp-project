@@ -1,0 +1,25 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+crash.log
+*.tfvars
+!example.tfvars
+
+# Ansible: installed deps + generated secrets (live on the controller only)
+ansible/roles/
+ansible/collections/
+ansible/.secrets/
+*.retry
+
+# Secrets
+.env
+*.pem
+*.key
+
+# OS / editor
+.DS_Store
+*:Zone.Identifier
+*Zone.Identifier
+.vscode/

@@ -1,0 +1,16 @@
+aws_region: ap-southeast-1
+aws_account_id: "551626543935"
+ecr_registry: "{{ aws_account_id }}.dkr.ecr.{{ aws_region }}.amazonaws.com"
+app_image: "{{ ecr_registry }}/devops-bootcamp/final-project-fikri"
+app_image_tag: latest
+
+domain: boyot.my
+app_url: "https://web.{{ domain }}"
+monitoring_url: "https://monitoring.{{ domain }}"
+
+web_private_ip: 10.0.0.5
+monitoring_private_ip: 10.0.0.136
+
+# geerlingguy.docker
+docker_users: [ubuntu]
+docker_install_compose_plugin: true

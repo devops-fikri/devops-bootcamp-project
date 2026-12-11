@@ -1,0 +1,14 @@
+# SSH to the servers through AWS SSM (no inbound port needed, works for private subnets).
+# Usage:  ssh -F scripts/ssh_config devops-ansible-controller
+# The Host name is the EC2 Name tag; ProxyCommand looks up the instance id from it,
+# so this keeps working after `terraform destroy` + `apply` gives new instance ids.
+
+Host devops-ansible-controller devops-web-server devops-monitoring-server
+  User ubuntu
+  IdentityFile ~/.ssh/devops-final
+  IdentitiesOnly yes
+  # Instance ids/host keys change on every rebuild; SSM already authenticates the target
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null
+  LogLevel ERROR
+  ProxyCommand sh -c 'aws ssm start-session --region ap-southeast-1 --document-name AWS-StartSSHSession --parameters portNumber=%p --target "$(aws ec2 describe-instances --region ap-southeast-1 --filters Name=tag:Name,Values=%h Name=instance-state-name,Values=running --query Reservations[0].Instances[0].InstanceId --output text)"'

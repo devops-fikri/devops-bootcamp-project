@@ -1,0 +1,241 @@
+# DevOps Bootcamp — Final Project
+
+> **Trust Me, I'm a DevOps Engineer** — one system built with Linux, Git, GitHub, AWS, Cloudflare,
+> Docker, CI/CD, Terraform, Ansible, Prometheus and Grafana.
+
+## URLs
+
+| What | URL |
+|---|---|
+| **Application** | <https://web.boyot.my> |
+| **Monitoring (Grafana)** | <https://monitoring.boyot.my> |
+| **Repository** | <https://github.com/devops-fikri/devops-bootcamp-project> |
+| Documentation (this page) | <https://devops-fikri.github.io/devops-bootcamp-project/> |
+
+![The app at web.boyot.my](docs/images/01-app-web-boyot-my.jpg)
+
+---
+
+## Architecture
+
+```
+                         Internet
+                 ┌───────────┴────────────┐
+        web.boyot.my                monitoring.boyot.my
+     (DNS A, proxied)              (Cloudflare Tunnel)
+                 │                          ▲  outbound only
+┌─ AWS ap-southeast-1 ──────────────────────┼───────────────────────────────┐
+│ devops-vpc 10.0.0.0/24                    │                               │
+│                                           │                               │
+│  public 10.0.0.0/25                       │  private 10.0.0.128/25        │
+│  ┌──────────────────────────┐             │  ┌──────────────────────────┐ │
+│  │ web server  10.0.0.5     │  :9100      │  │ monitoring  10.0.0.136   │ │
+│  │ Elastic IP               │◀────────────┼──│ Prometheus  (127.0.0.1)  │ │
+│  │ app container :80        │   scrape    └──│ Grafana     (127.0.0.1)  │ │
+│  │ node_exporter :9100      │                │ cloudflared              │ │
+│  └────────────▲─────────────┘                └────────────▲─────────────┘ │
+│               │ SSH :22 (from VPC)                        │ SSH :22       │
+│               │          ┌──────────────────────────┐     │               │
+│               └──────────│ Ansible controller       │─────┘               │
+│                          │ 10.0.0.135               │                     │
+│                          └──────────────────────────┘                     │
+│  devops-igw (public route)          devops-ngw (private route → internet) │
+│                                                                           │
+│  S3: devops-bootcamp-terraform-fikri (state)   ECR: final-project-fikri   │
+└───────────────────────────────────────────────────────────────────────────┘
+   All three servers: SSM instance profile — the only way into the private subnet.
+```
+
+| Component | Value |
+|---|---|
+| Region | `ap-southeast-1` |
+| VPC | `devops-vpc` `10.0.0.0/24` |
+| Subnets | `devops-public-subnet` `10.0.0.0/25`, `devops-private-subnet` `10.0.0.128/25` |
+| Route tables | `devops-public-route` (→ `devops-igw`), `devops-private-route` (→ `devops-ngw`) |
+| `devops-public-sg` | 80 from anywhere · 9100 from `10.0.0.136/32` only · 22 from the VPC |
+| `devops-private-sg` | 22 from the VPC |
+| Servers | web `10.0.0.5` + Elastic IP · controller `10.0.0.135` · monitoring `10.0.0.136` |
+| State bucket | `devops-bootcamp-terraform-fikri` (versioned, encrypted, public access blocked) |
+| ECR | `devops-bootcamp/final-project-fikri` |
+
+## Repository layout
+
+```
+app/                  Infratify/ship app + multi-stage Dockerfile + nginx.conf
+terraform/
+  bootstrap/          S3 bucket for remote state (local state, run once)
+  infra/              VPC, subnets, gateways, route tables, SGs, EC2, IAM, ECR
+ansible/
+  site.yml            entry point (docker → web → monitoring)
+  playbooks/          docker.yml, web.yml, monitoring.yml
+  files/ templates/   compose.yaml, Grafana provisioning + dashboard, prometheus.yaml
+scripts/              ssh_config (SSH over SSM), run-ansible.sh, set-tunnel-token.sh
+docs/images/          screenshots used on this page
+.github/workflows/    GitHub Pages deployment
+```
+
+---
+
+## How it was built — step by step
+
+Everything is run from Ubuntu (WSL) on the laptop. Tools: Terraform 1.17, AWS CLI v2 + Session
+Manager plugin, Docker, git, gh.
+
+### 1. Terraform backend (S3 state bucket)
+
+The bucket cannot hold its own state, so it is created once from `terraform/bootstrap` with local state.
+
+```bash
+cd terraform/bootstrap
+terraform init && terraform apply
+```
+
+`terraform/infra/providers.tf` then stores all other state in it:
+
+```hcl
+backend "s3" {
+  bucket       = "devops-bootcamp-terraform-fikri"
+  key          = "final-project/terraform.tfstate"
+  region       = "ap-southeast-1"
+  encrypt      = true
+  use_lockfile = true
+}
+```
+
+### 2. Network, security groups and servers
+
+```bash
+cd terraform/infra
+terraform init
+terraform plan -out=infra.tfplan
+terraform apply infra.tfplan     # 35 resources
+terraform output                 # Elastic IP, instance ids, SSM commands, ECR URL
+```
+
+- **Network** — `network.tf`: one VPC, public + private subnet, internet gateway, NAT gateway, two route tables.
+- **Security groups** — `security.tf`: rules exactly as in the table above.
+- **EC2** — `ec2.tf`: Ubuntu 24.04, fixed private IPs, IMDSv2 required. The controller installs Ansible on first boot (`userdata-controller.sh`, with retries).
+- **IAM** — `iam.tf`: one role per server. All get `AmazonSSMManagedInstanceCore`; only the web server also gets `AmazonEC2ContainerRegistryReadOnly`.
+
+Check all three are reachable through SSM:
+
+```bash
+aws ssm describe-instance-information --query 'InstanceInformationList[].[InstanceId,PingStatus,IPAddress]' --output text
+```
+
+### 3. Docker image → private ECR
+
+`app/Dockerfile` is multi-stage: Node builds the static site and runs the pre-flight test,
+then only the built files are copied into a small nginx image (~75 MB).
+
+```dockerfile
+FROM node:22-alpine AS build
+...
+RUN npm test && npm run build
+
+FROM nginx:1.27-alpine AS runtime
+COPY --from=build /app/dist /usr/share/nginx/html
+```
+
+```bash
+cd app
+REPO=$(terraform -chdir=../terraform/infra output -raw ecr_repository_url)
+docker build -t final-project:local .
+aws ecr get-login-password | docker login --username AWS --password-stdin ${REPO%%/*}
+docker tag final-project:local $REPO:latest && docker push $REPO:latest
+```
+
+The web server pulls this image with its **instance IAM role** (Amazon ECR credential helper),
+so no password is stored on the server.
+
+### 4. Configuration with Ansible — run from the controller
+
+The controller is in the private subnet, so the laptop reaches it with **SSH over SSM**
+(`scripts/ssh_config` — no inbound port needed). `scripts/run-ansible.sh` copies `ansible/` to the
+controller and runs the playbook **on the controller**:
+
+```bash
+scripts/run-ansible.sh
+```
+
+Inventory (`ansible/inventory.ini`) uses the private IPs:
+
+```ini
+[web]
+web-server ansible_host=10.0.0.5
+
+[monitoring]
+monitoring-server ansible_host=10.0.0.136
+```
+
+| Playbook | What it does |
+|---|---|
+| `playbooks/docker.yml` | Installs Docker on both servers with the Galaxy role **`geerlingguy.docker`** |
+| `playbooks/web.yml` | ECR credential helper → pulls the image → runs container `app` on port **80** → installs **node_exporter** (`prometheus.prometheus.node_exporter`) |
+| `playbooks/monitoring.yml` | Sends `compose.yaml`, `prometheus.yaml`, Grafana provisioning → `docker compose up` (Prometheus, Grafana, cloudflared) |
+
+**Idempotent** — running it again changes nothing:
+
+```
+PLAY RECAP *********************************************************************
+monitoring-server          : ok=27   changed=0    unreachable=0    failed=0    skipped=12
+web-server                 : ok=53   changed=0    unreachable=0    failed=0    skipped=23
+```
+
+### 5. Monitoring stack (containers)
+
+`ansible/files/compose.yaml` on the monitoring server:
+
+- **Prometheus** — config is a **bind mount** (`./prometheus:/etc/prometheus`), data in named volume `prometheus-data`. Scrapes `10.0.0.5:9100`.
+- **Grafana** — data in **named volume `grafana-data`** (survives the container being removed). Data source and the
+  *Node Exporter Full* dashboard (exported JSON) are provisioned from files, so they exist on first start.
+- Both listen on `127.0.0.1` only; nothing on this server is reachable from outside.
+
+`ansible/templates/prometheus.yaml.j2`:
+
+```yaml
+scrape_configs:
+  - job_name: node_exporter
+    static_configs:
+      - targets: ['10.0.0.5:9100']
+```
+
+### 6. Domain and secure access (Cloudflare)
+
+| Hostname | How |
+|---|---|
+| `web.boyot.my` | DNS **A** record → web server Elastic IP, proxied. SSL/TLS mode **Flexible** (browser ⇄ Cloudflare HTTPS, Cloudflare ⇄ server HTTP :80) |
+| `monitoring.boyot.my` | **Cloudflare Tunnel** `devops-final-monitoring` → `http://grafana:3000`. `cloudflared` runs as a container next to Grafana and only makes **outbound** connections |
+
+The tunnel token is never committed: `scripts/set-tunnel-token.sh` reads it hidden and stores it only
+on the controller, and Ansible writes it into a `0600` env file on the monitoring server.
+
+The monitoring server has **no public IP and no open inbound port** (only SSH from inside the VPC).
+
+![Cloudflare tunnel healthy](docs/images/03-cloudflare-tunnel-healthy.jpg)
+
+![Grafana login at monitoring.boyot.my](docs/images/02-grafana-login.jpg)
+
+### 7. Documentation
+
+This README is published with **GitHub Pages** by the workflow `.github/workflows/pages.yml`
+on every push to `main`.
+
+---
+
+## Verify
+
+```bash
+curl -I https://web.boyot.my                         # 200
+curl -s https://monitoring.boyot.my/api/health       # {"database":"ok",...}
+curl -m 5 http://<web-elastic-ip>:9100/metrics       # times out — 9100 is only open to 10.0.0.136
+```
+
+## Tear down
+
+```bash
+cd terraform/infra && terraform destroy
+```
+
+After a rebuild: update the `web` DNS record to the new Elastic IP and run `scripts/set-tunnel-token.sh`
+again (the token lives on the controller only).

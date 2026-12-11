@@ -1,0 +1,114 @@
+- name: Deploy Prometheus + Grafana stack on the monitoring server
+  hosts: monitoring
+  become: true
+  vars:
+    stack_dir: /opt/monitoring
+    # Generated once on the controller and kept there (never committed).
+    # Read it with:  cat ~/ansible/.secrets/grafana_admin   (on the controller)
+    grafana_admin_password: "{{ lookup('ansible.builtin.password', playbook_dir + '/../.secrets/grafana_admin', length=24, chars=['ascii_letters', 'digits']) }}"
+    # Put there by scripts/set-tunnel-token.sh (never committed)
+    tunnel_token_file: "{{ playbook_dir }}/../.secrets/tunnel_token"
+
+  tasks:
+    - name: Check the Cloudflare Tunnel token is on the controller
+      ansible.builtin.stat:
+        path: "{{ tunnel_token_file }}"
+      delegate_to: localhost
+      become: false
+      register: token_file
+
+    - name: Stop if the tunnel token is missing
+      ansible.builtin.assert:
+        that: token_file.stat.exists and token_file.stat.size > 0
+        fail_msg: "Run scripts/set-tunnel-token.sh on the laptop first."
+        quiet: true
+
+    - name: Create stack folders
+      ansible.builtin.file:
+        path: "{{ stack_dir }}/{{ item }}"
+        state: directory
+        mode: "0755"
+      loop:
+        - ""
+        - prometheus
+        - grafana/provisioning/datasources
+        - grafana/provisioning/dashboards
+        - grafana/dashboards
+
+    - name: Send Prometheus config (bind-mounted into the container)
+      ansible.builtin.template:
+        src: ../templates/prometheus.yaml.j2
+        dest: "{{ stack_dir }}/prometheus/prometheus.yaml"
+        mode: "0644"
+      notify: Reload Prometheus
+
+    - name: Send Grafana datasource + dashboard provisioning
+      ansible.builtin.copy:
+        src: "../files/grafana/{{ item.src }}"
+        dest: "{{ stack_dir }}/grafana/{{ item.dest }}"
+        mode: "0644"
+      loop:
+        - { src: datasource.yaml, dest: provisioning/datasources/prometheus.yaml }
+        - { src: dashboards.yaml, dest: provisioning/dashboards/default.yaml }
+        - { src: node-exporter-full.json, dest: dashboards/node-exporter-full.json }
+
+    - name: Send Grafana settings as an env file
+      ansible.builtin.copy:
+        dest: "{{ stack_dir }}/grafana.env"
+        mode: "0600"
+        content: |
+          GF_SECURITY_ADMIN_PASSWORD={{ grafana_admin_password }}
+          GF_SERVER_ROOT_URL={{ monitoring_url }}
+      no_log: true
+
+    - name: Send Cloudflare Tunnel token as an env file
+      ansible.builtin.copy:
+        dest: "{{ stack_dir }}/cloudflared.env"
+        mode: "0600"
+        content: |
+          TUNNEL_TOKEN={{ lookup('ansible.builtin.file', tunnel_token_file) | trim }}
+      no_log: true
+
+    - name: Remove old combined env file
+      ansible.builtin.file:
+        path: "{{ stack_dir }}/.env"
+        state: absent
+
+    - name: Send compose file
+      ansible.builtin.copy:
+        src: ../files/compose.yaml
+        dest: "{{ stack_dir }}/compose.yaml"
+        mode: "0644"
+
+    - name: Start the stack
+      community.docker.docker_compose_v2:
+        project_src: "{{ stack_dir }}"
+        state: present
+        pull: missing
+
+    - name: Wait for Prometheus to be ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/ready
+      register: prom_ready
+      retries: 20
+      delay: 3
+      until: prom_ready.status == 200
+
+    - name: Wait for Grafana to be ready
+      ansible.builtin.uri:
+        url: http://127.0.0.1:3000/api/health
+      register: grafana_ready
+      retries: 20
+      delay: 3
+      until: grafana_ready.status == 200
+
+  handlers:
+    # Prometheus is started with --web.enable-lifecycle, so it can reload config without a restart
+    - name: Reload Prometheus
+      ansible.builtin.uri:
+        url: http://127.0.0.1:9090/-/reload
+        method: POST
+      register: reload
+      retries: 10
+      delay: 3
+      until: reload.status == 200
