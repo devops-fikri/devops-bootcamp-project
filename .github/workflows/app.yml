@@ -94,7 +94,7 @@ jobs:
             --parameters "$PARAMS" \
             --query Command.CommandId --output text)
           echo "SSM command: $CMD_ID"
-          for i in $(seq 1 60); do
+          for i in $(seq 1 150); do  # up to ~12 min: SSM-based Ansible is slower than SSH
             sleep 5
             STATUS=$(aws ssm list-command-invocations --command-id "$CMD_ID" --details \
               --query 'CommandInvocations[0].Status' --output text)

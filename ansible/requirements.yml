@@ -4,3 +4,5 @@ roles:
 collections:
   - name: community.docker
   - name: prometheus.prometheus
+  - name: amazon.aws      # aws_ec2 dynamic inventory
+  - name: community.aws   # aws_ssm connection plugin (Ansible without SSH)

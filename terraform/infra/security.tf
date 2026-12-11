@@ -24,14 +24,9 @@ resource "aws_vpc_security_group_ingress_rule" "public_node_exporter" {
   to_port           = 9100
 }
 
-resource "aws_vpc_security_group_ingress_rule" "public_ssh" {
-  security_group_id = aws_security_group.public.id
-  description       = "SSH from inside the VPC (Ansible controller)"
-  cidr_ipv4         = var.vpc_cidr
-  ip_protocol       = "tcp"
-  from_port         = 22
-  to_port           = 22
-}
+# No port 22 (bonus "Ansible without port 22"): Ansible reaches this server through
+# AWS SSM (see ansible-ssm.tf). The SG description still says SSH because changing
+# a description forces AWS to replace the whole security group.
 
 resource "aws_vpc_security_group_egress_rule" "public_all" {
   security_group_id = aws_security_group.public.id
@@ -47,14 +42,8 @@ resource "aws_security_group" "private" {
   tags        = { Name = "devops-private-sg" }
 }
 
-resource "aws_vpc_security_group_ingress_rule" "private_ssh" {
-  security_group_id = aws_security_group.private.id
-  description       = "SSH from inside the VPC (Ansible controller)"
-  cidr_ipv4         = var.vpc_cidr
-  ip_protocol       = "tcp"
-  from_port         = 22
-  to_port           = 22
-}
+# No inbound rules at all: the controller and monitoring server are reached only through
+# AWS SSM (outbound HTTPS from the SSM agent), and Grafana only through the Cloudflare Tunnel.
 
 resource "aws_vpc_security_group_egress_rule" "private_all" {
   security_group_id = aws_security_group.private.id
