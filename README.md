@@ -34,7 +34,7 @@
 │  │ app container :80        │   scrape    └──│ Grafana     (127.0.0.1)  │ │
 │  │ node_exporter :9100      │                │ cloudflared              │ │
 │  └────────────▲─────────────┘                └────────────▲─────────────┘ │
-│               │ SSH :22 (from VPC)                        │ SSH :22       │
+│               │ AWS SSM (no port 22)                      │ AWS SSM       │
 │               │          ┌──────────────────────────┐     │               │
 │               └──────────│ Ansible controller       │─────┘               │
 │                          │ 10.0.0.135               │                     │
@@ -52,8 +52,8 @@
 | VPC | `devops-vpc` `10.0.0.0/24` |
 | Subnets | `devops-public-subnet` `10.0.0.0/25`, `devops-private-subnet` `10.0.0.128/25` |
 | Route tables | `devops-public-route` (→ `devops-igw`), `devops-private-route` (→ `devops-ngw`) |
-| `devops-public-sg` | 80 from anywhere · 9100 from `10.0.0.136/32` only · 22 from the VPC |
-| `devops-private-sg` | 22 from the VPC |
+| `devops-public-sg` | 80 from anywhere · 9100 from `10.0.0.136/32` only · ~~22 from the VPC~~ removed (bonus: Ansible via SSM) |
+| `devops-private-sg` | ~~22 from the VPC~~ removed — **no inbound rules at all** |
 | Servers | web `10.0.0.5` + Elastic IP · controller `10.0.0.135` · monitoring `10.0.0.136` |
 | State bucket | `devops-bootcamp-terraform-fikri` (versioned, encrypted, public access blocked) |
 | ECR | `devops-bootcamp/final-project-fikri` |
@@ -64,10 +64,11 @@
 app/                  Infratify/ship app + multi-stage Dockerfile + nginx.conf
 terraform/
   bootstrap/          S3 bucket for remote state (local state, run once)
-  infra/              VPC, subnets, gateways, route tables, SGs, EC2, IAM, ECR, CI OIDC role
+  infra/              VPC, subnets, gateways, route tables, SGs, EC2, IAM, ECR, CI OIDC roles, Ansible-SSM bucket
 ansible/
+  inventory.aws_ec2.yml  dynamic inventory (finds servers by Name tag, connects through SSM)
   site.yml            entry point (docker → web → monitoring)
-  playbooks/          docker.yml, web.yml, monitoring.yml
+  playbooks/          controller.yml (prepares controller), docker.yml, web.yml, monitoring.yml
   files/ templates/   compose.yaml, Grafana provisioning + dashboard, prometheus.yaml
 scripts/              ssh_config (SSH over SSM), run-ansible.sh, set-tunnel-token.sh
 docs/images/          screenshots used on this page
@@ -150,26 +151,38 @@ so no password is stored on the server.
 
 ### 4. Configuration with Ansible — run from the controller
 
-The controller is in the private subnet, so the laptop reaches it with **SSH over SSM**
+The controller is in the private subnet, so the laptop reaches it through an **SSM session**
 (`scripts/ssh_config` — no inbound port needed). `scripts/run-ansible.sh` copies `ansible/` to the
-controller and runs the playbook **on the controller**:
+controller and runs the playbooks **on the controller**:
 
 ```bash
 scripts/run-ansible.sh
 ```
 
-Inventory (`ansible/inventory.ini`) uses the private IPs:
+**Ansible without port 22 (bonus).** The controller does not SSH into the servers. It uses the
+**`community.aws.aws_ssm`** connection plugin: every task goes controller → AWS SSM API → SSM agent on
+the server, which only makes outbound HTTPS connections. So the security groups have **no port 22**
+at all, and no SSH private key exists on the controller.
 
-```ini
-[web]
-web-server ansible_host=10.0.0.5
+- `ansible/inventory.aws_ec2.yml` — **dynamic inventory** (`amazon.aws.aws_ec2`): finds the servers by
+  their `Name` tag and connects by instance ID, so a rebuilt server is picked up automatically.
+- `ansible/group_vars/docker_hosts.yml` — `ansible_connection: community.aws.aws_ssm` and the S3 bucket
+  the plugin uses to move module files (presigned URLs, objects expire after 1 day).
+- `terraform/infra/ansible-ssm.tf` — that bucket, plus extra rights for the **controller role only**:
+  `ssm:StartSession` on the web and monitoring servers, `ec2:DescribeInstances`, and the bucket.
+- `ansible/playbooks/controller.yml` — installs boto3 and AWS's `session-manager-plugin` on the controller.
 
-[monitoring]
-monitoring-server ansible_host=10.0.0.136
+```bash
+$ ansible-inventory --host devops-web-server | grep -E 'ansible_(connection|host)'
+    "ansible_connection": "community.aws.aws_ssm",
+    "ansible_host": "i-015ac6f69a7603c0c",
+$ bash -c 'echo > /dev/tcp/10.0.0.5/22'      # from the controller
+10.0.0.5:22 blocked
 ```
 
 | Playbook | What it does |
 |---|---|
+| `playbooks/controller.yml` | Runs on the controller itself: boto3 + Session Manager plugin for the SSM connection |
 | `playbooks/docker.yml` | Installs Docker on both servers with the Galaxy role **`geerlingguy.docker`** |
 | `playbooks/web.yml` | ECR credential helper → pulls the image → runs container `app` on port **80** → installs **node_exporter** (`prometheus.prometheus.node_exporter`) |
 | `playbooks/monitoring.yml` | Sends `compose.yaml`, `prometheus.yaml`, Grafana provisioning → `docker compose up` (Prometheus, Grafana, cloudflared) |
@@ -178,8 +191,8 @@ monitoring-server ansible_host=10.0.0.136
 
 ```
 PLAY RECAP *********************************************************************
-monitoring-server          : ok=27   changed=0    unreachable=0    failed=0    skipped=12
-web-server                 : ok=53   changed=0    unreachable=0    failed=0    skipped=23
+devops-monitoring-server   : ok=27   changed=0    unreachable=0    failed=0    skipped=12
+devops-web-server          : ok=53   changed=0    unreachable=0    failed=0    skipped=23
 ```
 
 ### 5. Monitoring stack (containers)
@@ -219,7 +232,7 @@ disk metrics from the web server (`10.0.0.5:9100`):
 The tunnel token is never committed: `scripts/set-tunnel-token.sh` reads it hidden and stores it only
 on the controller, and Ansible writes it into a `0600` env file on the monitoring server.
 
-The monitoring server has **no public IP and no open inbound port** (only SSH from inside the VPC).
+The monitoring server has **no public IP and no inbound rule at all** — not even SSH (Ansible reaches it through SSM).
 
 ![Cloudflare tunnel healthy](docs/images/03-cloudflare-tunnel-healthy.jpg)
 
@@ -283,6 +296,7 @@ deploy      ──►  SSM → controller → ansible-playbook playbooks/web.yml
 | CI/CD — code format checked (+2%) | `lint.yml` (terraform fmt, yamllint, shellcheck) |
 | GitHub — plan gate on PR (+3%) | `terraform-plan.yml` + branch protection on `main` (required check *Terraform plan*) |
 | GitHub — Pages on own domain (+2%) | <https://docs.boyot.my> (Cloudflare CNAME + Pages custom domain, HTTPS enforced) |
+| AWS — Ansible without port 22 (+3%) | `community.aws.aws_ssm` connection + dynamic inventory; port 22 removed from both SGs (`ansible-ssm.tf`, `security.tf`) |
 | AWS — IAM least privilege per server (+2%) | `iam.tf`: separate role per server; only the web server can read ECR. CI role scoped in `cicd.tf` |
 
 ---

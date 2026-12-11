@@ -1,0 +1,20 @@
+# Dynamic inventory: find the targets by their Name tag (no hard-coded IPs or instance IDs,
+# so a rebuilt server is picked up automatically). Each host is reached by instance ID
+# through AWS SSM -- see group_vars/docker_hosts.yml. No SSH, no port 22.
+plugin: amazon.aws.aws_ec2
+regions:
+  - ap-southeast-1
+filters:
+  instance-state-name: running
+  tag:Name:
+    - devops-web-server
+    - devops-monitoring-server
+hostnames:
+  - tag:Name
+compose:
+  ansible_host: instance_id
+  ansible_aws_ssm_instance_id: instance_id
+groups:
+  web: ec2_tags.Name == 'devops-web-server'
+  monitoring: ec2_tags.Name == 'devops-monitoring-server'
+  docker_hosts: true
