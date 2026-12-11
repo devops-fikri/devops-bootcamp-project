@@ -200,6 +200,11 @@ scrape_configs:
       - targets: ['10.0.0.5:9100']
 ```
 
+Grafana at `monitoring.boyot.my` — **Web Server - Node Exporter Full** dashboard with live CPU, memory and
+disk metrics from the web server (`10.0.0.5:9100`):
+
+![Grafana dashboard with web server metrics](docs/images/04-grafana-dashboard.jpg)
+
 ### 6. Domain and secure access (Cloudflare)
 
 | Hostname | How |
