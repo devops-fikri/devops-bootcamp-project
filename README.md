@@ -64,14 +64,14 @@
 app/                  Infratify/ship app + multi-stage Dockerfile + nginx.conf
 terraform/
   bootstrap/          S3 bucket for remote state (local state, run once)
-  infra/              VPC, subnets, gateways, route tables, SGs, EC2, IAM, ECR
+  infra/              VPC, subnets, gateways, route tables, SGs, EC2, IAM, ECR, CI OIDC role
 ansible/
   site.yml            entry point (docker → web → monitoring)
   playbooks/          docker.yml, web.yml, monitoring.yml
   files/ templates/   compose.yaml, Grafana provisioning + dashboard, prometheus.yaml
 scripts/              ssh_config (SSH over SSM), run-ansible.sh, set-tunnel-token.sh
 docs/images/          screenshots used on this page
-.github/workflows/    GitHub Pages deployment
+.github/workflows/    pages.yml (docs), lint.yml (format checks), app.yml (build → ECR → deploy)
 ```
 
 ---
@@ -225,6 +225,41 @@ The monitoring server has **no public IP and no open inbound port** (only SSH fr
 
 This README is published with **GitHub Pages** by the workflow `.github/workflows/pages.yml`
 on every push to `main`.
+
+### 8. CI/CD (bonus)
+
+| Workflow | Trigger | What it does |
+|---|---|---|
+| `pages.yml` | push to `main` (README/docs) | Builds this README with Jekyll and deploys it to GitHub Pages |
+| `lint.yml` | every push / PR | `terraform fmt -check` + `terraform validate` (both folders), `yamllint` (Ansible, workflows), `shellcheck` (scripts), app pre-flight `npm test` |
+| `app.yml` | push to `main` under `app/` | **Build** the multi-stage image → **push** `:<sha>` and `:latest` to private ECR → **deploy**: asks the Ansible controller (via SSM) to run `playbooks/web.yml`, which pulls the new image and recreates the container → smoke test `https://web.boyot.my` |
+
+**No AWS keys in GitHub.** The workflows log in to AWS with **OIDC**. `terraform/infra/cicd.tf` creates
+the GitHub OIDC provider and the role `devops-github-actions-role`, which:
+
+- can only be assumed from **this repo's `main` branch** (and its `production` environment),
+- can only push to **this ECR repository**,
+- can only run `AWS-RunShellScript` on the **Ansible controller**.
+
+Its ARN is stored as the repository variable `AWS_ROLE_ARN` (not a secret).
+
+Deploying through the controller keeps one source of truth: CI runs the same Ansible play as a
+manual run, so a manual `ansible-playbook` right after a CI deploy still reports `changed=0`.
+
+```
+build-push  ──►  docker build app/  ──►  ECR :<sha> + :latest
+deploy      ──►  SSM → controller → ansible-playbook playbooks/web.yml → web server pulls + restarts
+            ──►  curl https://web.boyot.my  → 200
+```
+
+## Bonus summary
+
+| Bonus | Done by |
+|---|---|
+| CI/CD — push image to ECR (+3%) | `app.yml` job *Build and push to ECR* |
+| CI/CD — deploy image to web server (+4%) | `app.yml` job *Deploy via Ansible controller (SSM)* |
+| CI/CD — code format checked (+2%) | `lint.yml` (terraform fmt, yamllint, shellcheck) |
+| AWS — IAM least privilege per server (+2%) | `iam.tf`: separate role per server; only the web server can read ECR. CI role scoped in `cicd.tf` |
 
 ---
 
