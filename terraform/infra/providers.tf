@@ -5,6 +5,10 @@ terraform {
       source  = "hashicorp/aws"
       version = "~> 6.0"
     }
+    cloudflare = {
+      source  = "cloudflare/cloudflare"
+      version = "~> 5.0"
+    }
   }
 
   # Remote state in the bucket created by terraform/bootstrap
@@ -27,3 +31,8 @@ provider "aws" {
     }
   }
 }
+
+# Token comes from the CLOUDFLARE_API_TOKEN environment variable, never from code:
+#   laptop: scripts/tf.sh loads it from ~/.config/devops-bootcamp/cloudflare_api_token
+#   CI:     repository secret CLOUDFLARE_API_TOKEN
+provider "cloudflare" {}

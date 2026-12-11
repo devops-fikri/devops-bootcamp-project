@@ -42,6 +42,11 @@ resource "aws_instance" "web" {
   }
 
   tags = { Name = "devops-web-server" }
+
+  # A newer Ubuntu image must not rebuild a running server; new servers get the newest one
+  lifecycle {
+    ignore_changes = [ami]
+  }
 }
 
 resource "aws_eip" "web" {
@@ -74,6 +79,10 @@ resource "aws_instance" "controller" {
 
   tags = { Name = "devops-ansible-controller" }
 
+  lifecycle {
+    ignore_changes = [ami]
+  }
+
   # Needs the NAT gateway to install Ansible on first boot
   depends_on = [aws_route_table_association.private, aws_nat_gateway.ngw]
 }
@@ -98,6 +107,10 @@ resource "aws_instance" "monitoring" {
   }
 
   tags = { Name = "devops-monitoring-server" }
+
+  lifecycle {
+    ignore_changes = [ami]
+  }
 
   depends_on = [aws_route_table_association.private, aws_nat_gateway.ngw]
 }
