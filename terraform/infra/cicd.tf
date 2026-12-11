@@ -1,6 +1,7 @@
 # GitHub Actions -> AWS without stored access keys (OIDC).
 # The role can only be assumed by workflows on the main branch of this repo,
-# and it can only: push to our ECR repo, and run a command on the web server via SSM.
+# and it can only: push to our ECR repo, and ask the Ansible controller (via SSM)
+# to run the web playbook, which pulls the new image onto the web server.
 
 variable "github_repo" {
   description = "owner/name of the GitHub repo allowed to assume the CI role"
@@ -80,12 +81,12 @@ data "aws_iam_policy_document" "github_actions" {
     resources = [aws_ecr_repository.app.arn]
   }
 
-  # run the deploy script only on the web server, only with AWS-RunShellScript
+  # run the deploy command only on the Ansible controller, only with AWS-RunShellScript
   statement {
-    sid     = "SsmDeployToWebServer"
+    sid     = "SsmRunAnsibleOnController"
     actions = ["ssm:SendCommand"]
     resources = [
-      aws_instance.web.arn,
+      aws_instance.controller.arn,
       "arn:aws:ssm:${var.region}::document/AWS-RunShellScript",
     ]
   }
@@ -109,6 +110,3 @@ output "github_actions_role_arn" {
   value       = aws_iam_role.github_actions.arn
 }
 
-output "web_instance_id" {
-  value = aws_instance.web.id
-}

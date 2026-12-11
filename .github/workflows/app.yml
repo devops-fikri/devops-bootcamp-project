@@ -17,7 +17,7 @@ permissions:
 env:
   AWS_REGION: ap-southeast-1
   ECR_REPOSITORY: devops-bootcamp/final-project-fikri
-  WEB_SERVER_NAME: devops-web-server
+  CONTROLLER_NAME: devops-ansible-controller
   APP_URL: https://web.boyot.my
 
 concurrency:
@@ -61,7 +61,7 @@ jobs:
           docker push "${{ steps.meta.outputs.image }}:latest"
 
   deploy:
-    name: Deploy to web server (SSM)
+    name: Deploy via Ansible controller (SSM)
     needs: build-push
     runs-on: ubuntu-latest
     environment:
@@ -74,38 +74,27 @@ jobs:
           role-to-assume: ${{ vars.AWS_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
-      # Same container settings as ansible/playbooks/web.yml, so Ansible and CI agree.
-      # Runs through SSM: no SSH and no open port needed for GitHub.
-      - name: Pull new image and restart the app container
-        env:
-          IMAGE: ${{ needs.build-push.outputs.image }}
+      # Deploy = run the same Ansible play the controller always uses (ansible/playbooks/web.yml).
+      # It pulls :latest from ECR and recreates the container only if the image changed,
+      # so CI and Ansible never disagree. Runs through SSM: GitHub needs no SSH or open port.
+      - name: Run web playbook on the Ansible controller
         run: |
-          cat > deploy.sh <<EOF
+          cat > deploy.sh <<'EOF'
           set -e
-          export HOME=/root
-          docker pull ${IMAGE}:latest
-          NEW=\$(docker image inspect ${IMAGE}:latest --format '{{.Id}}')
-          OLD=\$(docker inspect app --format '{{.Image}}' 2>/dev/null || true)
-          if [ "\$NEW" != "\$OLD" ]; then
-            docker rm -f app 2>/dev/null || true
-            docker run -d --name app --restart unless-stopped -p 80:80 ${IMAGE}:latest
-            echo "deployed \$NEW"
-          else
-            echo "already running \$NEW"
-          fi
-          for i in \$(seq 1 10); do curl -fsS -o /dev/null http://127.0.0.1/ && break; sleep 3; done
-          curl -fsS -o /dev/null -w 'local http %{http_code}\n' http://127.0.0.1/
-          docker image inspect ${IMAGE}:latest --format 'revision {{index .Config.Labels "org.opencontainers.image.revision"}}'
+          runuser -l ubuntu -c 'cd ~/ansible && ANSIBLE_NOCOLOR=1 ansible-playbook playbooks/web.yml' > /tmp/deploy.log 2>&1 || { tail -40 /tmp/deploy.log; exit 1; }
+          echo "Changed tasks:"; grep -B2 '^changed:' /tmp/deploy.log | grep '^TASK' || echo "  none (image already up to date)"
+          sed -n '/PLAY RECAP/,$p' /tmp/deploy.log
           EOF
           PARAMS=$(jq -n --rawfile s deploy.sh '{commands: [$s]}')
           CMD_ID=$(aws ssm send-command \
             --document-name AWS-RunShellScript \
-            --targets "Key=tag:Name,Values=${WEB_SERVER_NAME}" \
+            --targets "Key=tag:Name,Values=${CONTROLLER_NAME}" \
             --comment "deploy ${GITHUB_SHA::7}" \
+            --timeout-seconds 900 \
             --parameters "$PARAMS" \
             --query Command.CommandId --output text)
           echo "SSM command: $CMD_ID"
-          for i in $(seq 1 30); do
+          for i in $(seq 1 60); do
             sleep 5
             STATUS=$(aws ssm list-command-invocations --command-id "$CMD_ID" --details \
               --query 'CommandInvocations[0].Status' --output text)
