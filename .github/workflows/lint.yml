@@ -1,0 +1,64 @@
+# Code format and validity checks on every push and pull request.
+name: Lint and format check
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  terraform:
+    name: Terraform fmt + validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+
+      - name: terraform fmt -check
+        run: terraform fmt -check -recursive -diff terraform/
+
+      - name: terraform validate (bootstrap + infra)
+        run: |
+          for dir in terraform/bootstrap terraform/infra; do
+            echo "::group::$dir"
+            terraform -chdir="$dir" init -backend=false -input=false
+            terraform -chdir="$dir" validate
+            echo "::endgroup::"
+          done
+
+  yaml-shell:
+    name: YAML + shell lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: yamllint (Ansible, compose, workflows)
+        run: |
+          pipx install yamllint
+          yamllint --strict ansible/ .github/workflows/
+
+      - name: shellcheck (scripts + user data)
+        run: shellcheck --severity=warning scripts/*.sh terraform/infra/userdata-controller.sh
+
+  app:
+    name: App pre-flight check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: app
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+
+      - run: npm ci
+      - name: npm test (fails if ship.config.json is invalid)
+        run: npm test

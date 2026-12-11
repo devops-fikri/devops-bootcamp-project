@@ -1,0 +1,127 @@
+# Build the app image, push it to private ECR, then deploy it to the web server.
+# AWS access uses OIDC (no stored keys): role in terraform/infra/cicd.tf, ARN in repo variable AWS_ROLE_ARN.
+name: Build, push and deploy app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - app/**
+      - .github/workflows/app.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write   # needed to request the OIDC token for AWS
+
+env:
+  AWS_REGION: ap-southeast-1
+  ECR_REPOSITORY: devops-bootcamp/final-project-fikri
+  WEB_SERVER_NAME: devops-web-server
+  APP_URL: https://web.boyot.my
+
+concurrency:
+  group: app-deploy
+  cancel-in-progress: false
+
+jobs:
+  build-push:
+    name: Build and push to ECR
+    runs-on: ubuntu-latest
+    outputs:
+      image: ${{ steps.meta.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Log in to Amazon ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Image names
+        id: meta
+        run: |
+          IMAGE="${{ steps.ecr.outputs.registry }}/${ECR_REPOSITORY}"
+          echo "image=$IMAGE" >> "$GITHUB_OUTPUT"
+          echo "sha=${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - name: Build (multi-stage) and push :<sha> and :latest
+        run: |
+          docker build app \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -t "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}" \
+            -t "${{ steps.meta.outputs.image }}:latest"
+          docker push "${{ steps.meta.outputs.image }}:${{ steps.meta.outputs.sha }}"
+          docker push "${{ steps.meta.outputs.image }}:latest"
+
+  deploy:
+    name: Deploy to web server (SSM)
+    needs: build-push
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: ${{ env.APP_URL }}
+    steps:
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      # Same container settings as ansible/playbooks/web.yml, so Ansible and CI agree.
+      # Runs through SSM: no SSH and no open port needed for GitHub.
+      - name: Pull new image and restart the app container
+        env:
+          IMAGE: ${{ needs.build-push.outputs.image }}
+        run: |
+          cat > deploy.sh <<EOF
+          set -e
+          export HOME=/root
+          docker pull ${IMAGE}:latest
+          NEW=\$(docker image inspect ${IMAGE}:latest --format '{{.Id}}')
+          OLD=\$(docker inspect app --format '{{.Image}}' 2>/dev/null || true)
+          if [ "\$NEW" != "\$OLD" ]; then
+            docker rm -f app 2>/dev/null || true
+            docker run -d --name app --restart unless-stopped -p 80:80 ${IMAGE}:latest
+            echo "deployed \$NEW"
+          else
+            echo "already running \$NEW"
+          fi
+          for i in \$(seq 1 10); do curl -fsS -o /dev/null http://127.0.0.1/ && break; sleep 3; done
+          curl -fsS -o /dev/null -w 'local http %{http_code}\n' http://127.0.0.1/
+          docker image inspect ${IMAGE}:latest --format 'revision {{index .Config.Labels "org.opencontainers.image.revision"}}'
+          EOF
+          PARAMS=$(jq -n --rawfile s deploy.sh '{commands: [$s]}')
+          CMD_ID=$(aws ssm send-command \
+            --document-name AWS-RunShellScript \
+            --targets "Key=tag:Name,Values=${WEB_SERVER_NAME}" \
+            --comment "deploy ${GITHUB_SHA::7}" \
+            --parameters "$PARAMS" \
+            --query Command.CommandId --output text)
+          echo "SSM command: $CMD_ID"
+          for i in $(seq 1 30); do
+            sleep 5
+            STATUS=$(aws ssm list-command-invocations --command-id "$CMD_ID" --details \
+              --query 'CommandInvocations[0].Status' --output text)
+            echo "status: $STATUS"
+            case "$STATUS" in Success|Failed|TimedOut|Cancelled) break ;; esac
+          done
+          aws ssm list-command-invocations --command-id "$CMD_ID" --details \
+            --query 'CommandInvocations[0].CommandPlugins[0].Output' --output text
+          [ "$STATUS" = "Success" ]
+
+      - name: Smoke test public URL
+        run: |
+          for i in $(seq 1 10); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' "$APP_URL") || true
+            echo "$APP_URL -> $code"
+            [ "$code" = "200" ] && exit 0
+            sleep 5
+          done
+          exit 1
