@@ -188,7 +188,11 @@ web-server                 : ok=53   changed=0    unreachable=0    failed=0    s
 
 - **Prometheus** — config is a **bind mount** (`./prometheus:/etc/prometheus`), data in named volume `prometheus-data`. Scrapes `10.0.0.5:9100`.
 - **Grafana** — data in **named volume `grafana-data`** (survives the container being removed). Data source and the
-  *Node Exporter Full* dashboard (exported JSON) are provisioned from files, so they exist on first start.
+  dashboard are provisioned from files, so they exist on first start.
+- **Dashboard (Grafana 1: import → adjust → export)** — imported *Node Exporter Full* (grafana.com ID 1860),
+  adjusted it (data source fixed to our Prometheus, title *Web Server - Node Exporter Full*, fixed uid), then
+  **exported the JSON** to `ansible/files/grafana/node-exporter-full.json`. Ansible copies that export to the
+  server and Grafana loads it from `ansible/files/grafana/dashboards.yaml`.
 - Both listen on `127.0.0.1` only; nothing on this server is reachable from outside.
 
 `ansible/templates/prometheus.yaml.j2`:
