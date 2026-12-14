@@ -18,33 +18,9 @@
 
 ## Architecture
 
-```
-                         Internet
-                 ┌───────────┴────────────┐
-        web.boyot.my                monitoring.boyot.my
-     (DNS A, proxied)              (Cloudflare Tunnel)
-                 │                          ▲  outbound only
-┌─ AWS ap-southeast-1 ──────────────────────┼───────────────────────────────┐
-│ devops-vpc 10.0.0.0/24                    │                               │
-│                                           │                               │
-│  public 10.0.0.0/25                       │  private 10.0.0.128/25        │
-│  ┌──────────────────────────┐             │  ┌──────────────────────────┐ │
-│  │ web server  10.0.0.5     │  :9100      │  │ monitoring  10.0.0.136   │ │
-│  │ Elastic IP               │◀────────────┼──│ Prometheus  (127.0.0.1)  │ │
-│  │ app container :80        │   scrape    └──│ Grafana     (127.0.0.1)  │ │
-│  │ node_exporter :9100      │                │ cloudflared              │ │
-│  └────────────▲─────────────┘                └────────────▲─────────────┘ │
-│               │ AWS SSM (no port 22)                      │ AWS SSM       │
-│               │          ┌──────────────────────────┐     │               │
-│               └──────────│ Ansible controller       │─────┘               │
-│                          │ 10.0.0.135               │                     │
-│                          └──────────────────────────┘                     │
-│  devops-igw (public route)          devops-ngw (private route → internet) │
-│                                                                           │
-│  S3: devops-bootcamp-terraform-fikri (state)   ECR: final-project-fikri   │
-└───────────────────────────────────────────────────────────────────────────┘
-   All three servers: SSM instance profile — the only way into the private subnet.
-```
+![Architecture diagram: Cloudflare, AWS VPC with public and private subnets, web, controller and monitoring servers](docs/images/00-architecture.png)
+
+> All three servers have an SSM instance profile — the only way into the private subnet. No server accepts SSH (port 22).
 
 | Component | Value |
 |---|---|
